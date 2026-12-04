@@ -854,6 +854,15 @@ pub enum DeviceLeaveReason {
     KeepaliveTimeout,
 }
 
+/// Security metadata from the verified NWK header of a direct unicast.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirectNwkReception {
+    pub sender: Eui64,
+    pub key_sequence: u8,
+    pub counter: u32,
+    pub aps_counter: u8,
+}
+
 #[derive(Debug, Clone)]
 pub enum ZigbeeNotification {
     ReceivedApsCommand {
@@ -867,6 +876,7 @@ pub enum ZigbeeNotification {
         lqi: u8,
         rssi: i8,
         data: Vec<u8>,
+        direct_nwk: Option<DirectNwkReception>,
     },
     /// The outgoing NWK security frame counter has advanced; the client should persist
     /// it to prevent a rollback on restart
@@ -1325,6 +1335,30 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                     // the stack; the client still observes the frames
                     self.handle_zdp_frame(&nwk_frame, &aps_frame);
 
+                    let direct_nwk = if aps_frame.group_id.is_none()
+                        && ieee802154_data_frame.header.src_address
+                            == Some(Ieee802154Address::Nwk(nwk_frame.nwk_header.source))
+                        && nwk_frame.nwk_header.destination == self.state.network_address
+                        && nwk_frame
+                            .nwk_header
+                            .destination_ieee
+                            .is_none_or(|ieee| ieee == self.state.ieee_address)
+                        && let Some(aux) = &nwk_frame.aux_header
+                        && let Some(sender) = aux.extended_source
+                        && nwk_frame
+                            .nwk_header
+                            .source_ieee
+                            .is_none_or(|ieee| ieee == sender)
+                    {
+                        Some(DirectNwkReception {
+                            sender,
+                            key_sequence: aux.key_sequence_number,
+                            counter: aux.frame_counter,
+                            aps_counter: aps_frame.counter,
+                        })
+                    } else {
+                        None
+                    };
                     let notification = ZigbeeNotification::ReceivedApsCommand {
                         source: nwk_frame.nwk_header.source,
                         destination: nwk_frame.nwk_header.destination,
@@ -1336,6 +1370,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                         lqi: packet.lqi,
                         rssi: packet.rssi,
                         data: aps_frame.asdu.to_vec(),
+                        direct_nwk,
                     };
                     self.push_notification(notification);
                 }

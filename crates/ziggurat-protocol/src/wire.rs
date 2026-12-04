@@ -675,6 +675,33 @@ pub struct ReceivedApsPayload {
     pub data: Vec<u8>,
 }
 
+/// Optional, append-only extension of `ReceivedAps`. Legacy clients decode
+/// the original frame and ignore the trailer.
+#[abstract_bits]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirectNwkPayload {
+    pub extension: u8,
+    pub sender: Eui64,
+    pub key_sequence: u8,
+    pub counter: u32,
+    pub aps_counter: u8,
+}
+
+impl DirectNwkPayload {
+    pub const EXTENSION: u8 = 0x01;
+}
+
+pub fn parse_received_aps(
+    payload: &[u8],
+) -> Option<(ReceivedApsPayload, Option<DirectNwkPayload>)> {
+    let mut reader = BitReader::from(payload);
+    let received = ReceivedApsPayload::read_abstract_bits(&mut reader).ok()?;
+    let direct = DirectNwkPayload::read_abstract_bits(&mut reader)
+        .ok()
+        .filter(|extension| extension.extension == DirectNwkPayload::EXTENSION);
+    Some((received, direct))
+}
+
 /// A send's terminal verdict, carried in its `SendConfirm` / `ApsAckConfirm` /
 /// `BroadcastConfirm` notification. Mirrors the driver's `DeliveryError`; admission
 /// failures ride the synchronous `Error` frame's [`Status`] instead.
@@ -960,7 +987,7 @@ impl Event {
 pub enum Notification {
     Hello(HelloPayload),
     LastReset(LastResetPayload),
-    ReceivedAps(ReceivedApsPayload),
+    ReceivedAps(ReceivedApsPayload, Option<DirectNwkPayload>),
     SendConfirm(RequestId, SendConfirmPayload),
     ApsAckConfirm(RequestId, ApsAckConfirmPayload),
     BroadcastConfirm(RequestId, BroadcastConfirmPayload),
@@ -978,7 +1005,7 @@ impl Notification {
         let (command, request_id) = match self {
             Self::Hello(_) => (NotificationCommand::Hello, 0),
             Self::LastReset(_) => (NotificationCommand::LastReset, 0),
-            Self::ReceivedAps(_) => (NotificationCommand::ReceivedAps, 0),
+            Self::ReceivedAps(..) => (NotificationCommand::ReceivedAps, 0),
             Self::SendConfirm(request_id, _) => (NotificationCommand::SendConfirm, *request_id),
             Self::ApsAckConfirm(request_id, _) => (NotificationCommand::ApsAckConfirm, *request_id),
             Self::BroadcastConfirm(request_id, _) => {
@@ -996,7 +1023,12 @@ impl Notification {
         let fits = match self {
             Self::Hello(payload) => append(&mut bytes, payload),
             Self::LastReset(payload) => append(&mut bytes, payload),
-            Self::ReceivedAps(payload) => append(&mut bytes, payload),
+            Self::ReceivedAps(payload, direct_nwk) => {
+                append(&mut bytes, payload)
+                    && direct_nwk
+                        .as_ref()
+                        .is_none_or(|direct| append(&mut bytes, direct))
+            }
             Self::SendConfirm(_, payload) => append(&mut bytes, payload),
             Self::ApsAckConfirm(_, payload) => append(&mut bytes, payload),
             Self::BroadcastConfirm(_, payload) => append(&mut bytes, payload),
@@ -1052,4 +1084,54 @@ pub fn parse<T: AbstractBits>(payload: &[u8]) -> Option<T> {
 
 pub fn require<T: AbstractBits>(payload: &[u8]) -> Result<T, Error> {
     parse(payload).ok_or(Error::Status(Status::MalformedPayload))
+}
+
+#[cfg(test)]
+mod received_aps_tests {
+    use super::*;
+
+    #[test]
+    fn received_aps_keeps_legacy_data_with_optional_direct_security() {
+        let received = ReceivedApsPayload {
+            source: Nwk(0x1234),
+            destination: Nwk(0),
+            has_group: false,
+            group: 0,
+            profile_id: 0x0104,
+            cluster_id: 6,
+            src_ep: 1,
+            dst_ep: 1,
+            lqi: 255,
+            rssi: 0,
+            data: alloc::vec![0x11, 0x22, 0x33],
+        };
+        let direct = DirectNwkPayload {
+            extension: DirectNwkPayload::EXTENSION,
+            sender: Eui64([1; 8]),
+            key_sequence: 4,
+            counter: 1_234,
+            aps_counter: 12,
+        };
+        let legacy = Notification::ReceivedAps(received.clone(), None)
+            .frame()
+            .unwrap();
+        let extended = Notification::ReceivedAps(received.clone(), Some(direct))
+            .frame()
+            .unwrap();
+        assert!(extended.starts_with(&legacy));
+        let (_, prefix_len) = Header::parse(&extended).unwrap();
+        let legacy_read = parse::<ReceivedApsPayload>(&extended[prefix_len..]).unwrap();
+        assert_eq!(legacy_read.data, received.data);
+        assert_eq!(
+            parse_received_aps(&extended[prefix_len..]).unwrap().1,
+            Some(direct)
+        );
+        assert_eq!(parse_received_aps(&legacy[prefix_len..]).unwrap().1, None);
+        assert_eq!(
+            parse_received_aps(&extended[prefix_len..extended.len() - 1])
+                .unwrap()
+                .1,
+            None
+        );
+    }
 }
