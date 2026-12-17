@@ -909,6 +909,14 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
 
         let start_discovery = {
             let mut pending = self.state.pending_routes.lock();
+            // A cancelled request must not lend its nearly expired discovery
+            // window to a new request for the same destination.
+            if let Some(bucket) = pending.get_mut(&destination) {
+                bucket.frames.retain(|frame| !frame.outcome.stopped());
+                if bucket.frames.is_empty() {
+                    pending.remove(&destination);
+                }
+            }
             let is_new = !pending.contains_key(&destination);
             pending
                 .entry(destination)
@@ -1111,11 +1119,12 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
 
                 // A send cancelled while queued never reaches the air; its token frees
                 // as `token` drops here.
-                if Self::outcome_cancelled(&outcome) {
+                if outcome.stopped() {
                     self.resolve_outcome(outcome, Err(DeliveryError::Cancelled));
                     continue;
                 }
 
+                self.begin_aps_transmission(&outcome);
                 match *kind {
                     SendKind::Unicast {
                         nwk_frame,
@@ -1163,7 +1172,12 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                     tracing::warn!("Background send failed: {err}");
                 }
             }
-            TxOutcome::Track { slot, stage } => slot.resolve(stage, result),
+            TxOutcome::Track { slot, stage } => {
+                if stage == TrackStage::HandOff {
+                    self.complete_aps_handoff(&slot, result.is_ok());
+                }
+                slot.resolve(stage, result);
+            }
             TxOutcome::IndirectDelivery {
                 destination,
                 transaction,
@@ -1171,7 +1185,10 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 // 802.15.4 spec 6.7.3: a transaction is only extracted once
                 // acknowledged, so a failed transmit goes back to the head of the
                 // queue for the next poll
-                Err(err) if self.core_now() < transaction.expires_at => {
+                Err(err)
+                    if self.core_now() < transaction.expires_at
+                        && !transaction.completion.stopped() =>
+                {
                     tracing::warn!(
                         "Indirect transmit to {destination:?} failed ({err}), requeueing"
                     );
@@ -1341,7 +1358,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             while i < pending.len() {
                 // A retry that is due, or cancelled, is pulled: due ones re-enqueue,
                 // cancelled ones resolve below (freeing their token early).
-                if pending[i].next_attempt <= now || Self::outcome_cancelled(&pending[i].outcome) {
+                if pending[i].next_attempt <= now || pending[i].outcome.stopped() {
                     // Order does not matter (the priority queue reorders anyway), so an
                     // O(1) swap-remove is fine.
                     due.push(pending.swap_remove(i));
@@ -1355,7 +1372,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         };
 
         for retry in due {
-            if Self::outcome_cancelled(&retry.outcome) {
+            if retry.outcome.stopped() {
                 self.resolve_outcome(retry.outcome, Err(DeliveryError::Cancelled));
                 continue;
             }
@@ -1371,13 +1388,6 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 retry.token,
             );
         }
-    }
-
-    /// Whether this outcome belongs to a cancelled send. Only a tracked send carries a
-    /// slot, and only a tracked send can be cancelled; every reactor checks this before
-    /// acting on the entry it holds, dropping it and resolving `Err(Cancelled)` if set.
-    fn outcome_cancelled(outcome: &TxOutcome) -> bool {
-        matches!(outcome, TxOutcome::Track { slot, .. } if slot.is_cancelled())
     }
 
     /// Nudge every reactor that parks a cancellable send, so a just-set cancel flag is

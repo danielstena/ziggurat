@@ -94,6 +94,17 @@ impl SendTracker {
         })
     }
 
+    /// The client that owned these requests can no longer receive confirmations.
+    pub fn cancel_all(&mut self) {
+        for entry in self.entries.values() {
+            entry.handle.cancel();
+        }
+    }
+
+    pub fn contains(&self, id: RequestId) -> bool {
+        self.entries.contains_key(&id)
+    }
+
     /// One reactor pass: emit every confirm frame now owed and drop entries that have
     /// emitted their last. Per-entry `emitted_send_confirm` flags keep the two-frame kind
     /// exactly-once and ordered even though a coalesced wake sweeps the whole table.

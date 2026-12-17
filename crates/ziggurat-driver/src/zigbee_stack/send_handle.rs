@@ -70,6 +70,12 @@ impl SendSlot {
         self.cancelled.load(Ordering::Relaxed)
     }
 
+    // An early APS ack can complete the send while the MAC still has a
+    // retry pending. Never send that retry once a terminal result exists.
+    pub(super) fn stopped(&self) -> bool {
+        self.is_cancelled() || self.progress.lock().delivered.is_some()
+    }
+
     /// Resolve one of the send's stages, applying the write rules:
     ///
     /// 1. **First write wins** — both fields are write-once; a later write is ignored.
@@ -177,12 +183,12 @@ impl SendHandle {
         }
     }
 
-    /// Request cancellation. Sets the flag every in-flight reactor checks before acting;
-    /// the reactor that next touches this send drops its entry and resolves both stages
-    /// `Err(Cancelled)`. Cleanup is lazy (the next reactor pass) unless the caller also
-    /// nudges the reactor wakes.
+    /// Cancel outstanding stages now. Queue cleanup is lazy. A transmission
+    /// already handed to the radio cannot be recalled.
     pub fn cancel(&self) {
         self.slot.cancelled.store(true, Ordering::Relaxed);
+        self.slot
+            .resolve(TrackStage::Delivery, Err(DeliveryError::Cancelled));
     }
 
     /// Register the tracker's aggregate wake, notified on any stage resolution in

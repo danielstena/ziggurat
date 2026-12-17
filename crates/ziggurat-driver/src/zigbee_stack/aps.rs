@@ -16,11 +16,41 @@ use ziggurat_zigbee::Instant as CoreInstant;
 use ziggurat_zigbee::flat_map::Entry;
 
 use super::{
-    ApsAck, ApsAckData, Broadcast, DeliveryError, EnqueueError, NwkSecurityMode, PendingApsAck,
-    RouteDirective, SendHandle, SendMode, SendSlot, TrackStage, TxOutcome, TxPolicy, TxPriority,
-    Unicast, ZigbeeStack,
+    AckPhase, ApsAck, ApsAckData, Broadcast, DeliveryError, EnqueueError, NwkSecurityMode,
+    PendingApsAck, RouteDirective, SendHandle, SendMode, SendSlot, TrackStage, TxOutcome, TxPolicy,
+    TxPriority, Unicast, ZigbeeStack,
 };
 use crate::frame_token::TrafficClass;
+
+impl PendingApsAck {
+    fn begin_transmission(&mut self) {
+        if let AckPhase::Queued(timeout) = self.phase {
+            self.phase = AckPhase::Transmitting(timeout);
+        }
+    }
+
+    fn handed_off(&mut self, now: CoreInstant) {
+        if let AckPhase::Transmitting(timeout) = self.phase {
+            self.phase = AckPhase::Awaiting(now + timeout);
+        }
+    }
+
+    fn deadline(&self) -> Option<CoreInstant> {
+        match self.phase {
+            AckPhase::Awaiting(deadline) => Some(deadline),
+            _ => None,
+        }
+    }
+
+    fn accepts_ack(&self, now: CoreInstant) -> bool {
+        !self.slot.stopped()
+            && match self.phase {
+                AckPhase::Queued(_) => false,
+                AckPhase::Transmitting(_) => true,
+                AckPhase::Awaiting(deadline) => now < deadline,
+            }
+    }
+}
 
 impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     /// The EUI64 an inbound secured APS frame was encrypted by: the auxiliary header's
@@ -86,15 +116,46 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         tracing::trace!("Received APS ack: {ack_data:?}");
 
         // The oldest match: the ack carries no way to tell two frames sharing a key apart
+        let now = self.core_now();
         let mut pending = self.state.pending_aps_acks.lock();
         let matched = pending
             .iter()
-            .position(|entry| entry.ack_data == ack_data)
+            .position(|entry| entry.ack_data == ack_data && entry.accepts_ack(now))
             .map(|index| pending.remove(index));
         drop(pending);
 
         if let Some(PendingApsAck { slot, .. }) = matched {
             slot.resolve(TrackStage::Delivery, Ok(()));
+        }
+    }
+
+    pub(super) fn begin_aps_transmission(&self, outcome: &TxOutcome) {
+        if let Some(slot) = outcome.tracked_slot()
+            && let Some(entry) = self
+                .state
+                .pending_aps_acks
+                .lock()
+                .iter_mut()
+                .find(|entry| Arc::ptr_eq(&entry.slot, slot))
+        {
+            entry.begin_transmission();
+        }
+    }
+
+    pub(super) fn complete_aps_handoff(&self, slot: &Arc<SendSlot>, success: bool) {
+        let now = self.core_now();
+        let mut pending = self.state.pending_aps_acks.lock();
+        if let Some(index) = pending
+            .iter()
+            .position(|entry| Arc::ptr_eq(&entry.slot, slot))
+        {
+            if success && !slot.stopped() {
+                pending[index].handed_off(now);
+            } else {
+                pending.remove(index);
+            }
+            drop(pending);
+            self.aps_ack_wake.notify_one();
         }
     }
 
@@ -291,15 +352,15 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             TrackStage::Delivery
         };
 
-        // An APS-ack send registers its pending ack (with the deadline the timeout
-        // reactor uses) before enqueueing so a fast reply is caught.
+        // Register before enqueueing, accept replies only from the first radio
+        // attempt, and charge the ack window only after successful handoff.
         let registered_slot = ack_data.is_some().then(|| slot.clone());
         if let Some(ack_data) = ack_data {
-            let deadline = self.core_now() + self.aps_ack_timeout(destination, sleepy_destination);
+            let timeout = self.aps_ack_timeout(destination, sleepy_destination);
             self.state.pending_aps_acks.lock().push(PendingApsAck {
                 ack_data,
                 slot: slot.clone(),
-                deadline,
+                phase: AckPhase::Queued(timeout),
             });
             self.aps_ack_wake.notify_one();
         }
@@ -466,14 +527,12 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             .pending_aps_acks
             .lock()
             .iter()
-            .map(|pending| pending.deadline)
+            .filter_map(PendingApsAck::deadline)
             .min()
     }
 
     /// Expire pending APS acks: an entry past its deadline resolves `delivered` with a
-    /// timeout, and a cancelled entry with `Cancelled`. A stale entry whose send already
-    /// failed at handoff still expires here; its slot is already resolved, so the late
-    /// write is ignored (write-once, rule 1).
+    /// timeout, and a cancelled entry with `Cancelled`, even before handoff.
     fn expire_aps_acks(&self) {
         let now = self.core_now();
 
@@ -482,7 +541,8 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             .pending_aps_acks
             .lock()
             .extract_if(.., |entry| {
-                entry.deadline <= now || entry.slot.is_cancelled()
+                entry.deadline().is_some_and(|deadline| deadline <= now)
+                    || entry.slot.is_cancelled()
             })
             .map(|entry| {
                 let cancelled = entry.slot.is_cancelled();
@@ -499,5 +559,88 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
 
             slot.resolve(TrackStage::Delivery, result);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn queued() -> (SendHandle, PendingApsAck) {
+        let (handle, slot) = SendHandle::new();
+        let ack_data = ApsAckData {
+            src: Nwk(12),
+            destination_endpoint: Some(1),
+            cluster_id: Some(6),
+            profile_id: Some(260),
+            source_endpoint: Some(1),
+            counter: 1,
+        };
+        (
+            handle,
+            PendingApsAck {
+                ack_data,
+                slot,
+                phase: AckPhase::Queued(Duration::from_secs(5)),
+            },
+        )
+    }
+
+    #[test]
+    fn route_wait_is_not_part_of_the_ack_window() {
+        let (handle, mut entry) = queued();
+        let now = CoreInstant::from_micros(9_000_000);
+        assert!(entry.deadline().is_none());
+        assert!(!entry.accepts_ack(now));
+        entry.begin_transmission();
+        assert!(entry.accepts_ack(now));
+        assert!(entry.deadline().is_none());
+        entry.handed_off(now);
+        entry.handed_off(now + Duration::from_secs(2));
+        assert_eq!(entry.deadline(), Some(now + Duration::from_secs(5)));
+        assert!(entry.accepts_ack(now + Duration::from_secs(4)));
+        assert!(!entry.accepts_ack(now + Duration::from_secs(5)));
+        assert!(handle.status().delivered.is_none());
+    }
+
+    #[test]
+    fn route_failure_is_terminal_without_a_phantom_ack_timeout() {
+        let (handle, entry) = queued();
+        entry.slot.resolve(
+            TrackStage::HandOff,
+            Err(DeliveryError::RouteDiscoveryTimeout(
+                crate::runtime::Elapsed,
+            )),
+        );
+        assert!(entry.deadline().is_none());
+        assert!(entry.slot.stopped());
+        assert!(matches!(
+            handle.status().delivered,
+            Some(Err(DeliveryError::RouteDiscoveryTimeout(_)))
+        ));
+    }
+
+    #[test]
+    fn early_ack_stops_mac_retry_and_cancellation_stops_parked_send() {
+        let (handle, mut entry) = queued();
+        let outcome = TxOutcome::Track {
+            slot: entry.slot.clone(),
+            stage: TrackStage::HandOff,
+        };
+        entry.begin_transmission();
+        assert!(!outcome.stopped());
+        entry.slot.resolve(TrackStage::Delivery, Ok(()));
+        assert!(outcome.stopped());
+        handle.cancel();
+        assert!(matches!(handle.status().delivered, Some(Ok(()))));
+
+        let (handle, entry) = queued();
+        handle.cancel();
+        assert!(entry.slot.stopped());
+        entry.slot.resolve(TrackStage::HandOff, Ok(()));
+        assert!(matches!(
+            handle.status().handed_off,
+            Some(Err(DeliveryError::Cancelled))
+        ));
     }
 }

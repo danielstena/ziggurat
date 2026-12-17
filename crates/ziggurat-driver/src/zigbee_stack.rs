@@ -403,7 +403,28 @@ pub struct Broadcast {
 pub struct PendingApsAck {
     pub(crate) ack_data: ApsAckData,
     pub(crate) slot: Arc<SendSlot>,
-    pub(crate) deadline: CoreInstant,
+    pub(crate) phase: AckPhase,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum AckPhase {
+    Queued(Duration),
+    Transmitting(Duration),
+    Awaiting(CoreInstant),
+}
+
+impl TxOutcome {
+    fn tracked_slot(&self) -> Option<&Arc<SendSlot>> {
+        match self {
+            Self::Track { slot, .. } => Some(slot),
+            Self::IndirectDelivery { transaction, .. } => transaction.completion.tracked_slot(),
+            Self::Discard => None,
+        }
+    }
+
+    fn stopped(&self) -> bool {
+        self.tracked_slot().is_some_and(|slot| slot.stopped())
+    }
 }
 
 /// A transmit queued for the single sender task ([`ZigbeeStack::sender_task`]). The NWK

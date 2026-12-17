@@ -306,6 +306,7 @@ impl ZigguratServer {
 
         notification_forwarder.abort();
         send_sweeper.abort();
+        self.cancel_connection_sends(&sends);
         drop(outbound_tx);
         let _ = writer.await;
 
@@ -349,10 +350,13 @@ impl ZigguratServer {
         let mut reader = reader;
         let mut buffer = [0u8; 1024];
         let mut accumulator: Vec<u8> = Vec::new();
-        'read: loop {
-            let read = reader.read(&mut buffer).await?;
+        let result = 'read: loop {
+            let read = match reader.read(&mut buffer).await {
+                Ok(read) => read,
+                Err(error) => break Err(error),
+            };
             if read == 0 {
-                break;
+                break Ok(());
             }
             for &byte in &buffer[..read] {
                 if byte != 0 {
@@ -367,7 +371,7 @@ impl ZigguratServer {
                 match decoded {
                     Ok(frame) => {
                         if !self.handle_frame(&frame, addr, &outbound_tx, &sends).await {
-                            break 'read;
+                            break 'read Ok(());
                         }
                     }
                     // Unframeable input is attributable to no request, so nothing
@@ -375,14 +379,22 @@ impl ZigguratServer {
                     Err(e) => tracing::warn!("COBS decode failed: {e:?}"),
                 }
             }
-        }
+        };
 
         notification_forwarder.abort();
         send_sweeper.abort();
+        self.cancel_connection_sends(&sends);
         drop(outbound_tx);
         let _ = writer_task.await;
 
-        Ok(())
+        result
+    }
+
+    fn cancel_connection_sends(&self, sends: &Sends) {
+        sends.tracker.lock().unwrap().cancel_all();
+        if let Some(stack) = self.current_stack() {
+            stack.nudge_cancellation();
+        }
     }
 
     async fn run_stdio(self: Arc<Self>) -> std::io::Result<()> {
@@ -424,6 +436,28 @@ impl ZigguratServer {
         tracing::debug!("Request from {addr}: command={:#04x}", header.command);
 
         match request {
+            // These handlers enqueue synchronously. Preserve wire order so
+            // cancellation can never overtake registration of its own send.
+            Ok(
+                request @ (proto::Request::SendUnicast(_)
+                | proto::Request::SendGroupcast(_)
+                | proto::Request::SendBroadcast(_)
+                | proto::Request::CancelRequest(_)),
+            ) => {
+                let id = header.request_id;
+                let response = if !matches!(request, proto::Request::CancelRequest(_))
+                    && sends.tracker.lock().unwrap().contains(id)
+                {
+                    Err(proto::Status::InvalidRequest.into())
+                } else {
+                    self.handle(id, request, outbound, sends).await
+                };
+                let frame = match response {
+                    Ok(reply) => reply.frame(header.command, id),
+                    Err(error) => error.frame(header.command, id),
+                };
+                outbound.send(frame).await.is_ok()
+            }
             Ok(request) => {
                 self.dispatch(header, request, outbound.clone(), sends.clone());
                 true
