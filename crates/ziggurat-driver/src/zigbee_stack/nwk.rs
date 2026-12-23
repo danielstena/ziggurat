@@ -1153,7 +1153,9 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                         self.resolve_outcome(outcome, result);
                     }
                     SendKind::Raw { frame } => {
-                        let result = self.send_802154_frame(frame).await;
+                        let result = self
+                            .send_802154_frame(frame, Some((&outcome, priority)))
+                            .await;
                         self.resolve_outcome(outcome, result);
                     }
                 }
@@ -1243,7 +1245,10 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
 
         self.increment_tx_total();
 
-        let Err(e) = self.send_802154_frame(ieee802154_frame).await else {
+        let Err(e) = self
+            .send_802154_frame(ieee802154_frame, Some((&outcome, priority)))
+            .await
+        else {
             self.resolve_outcome(outcome, Ok(()));
             return;
         };
@@ -1636,7 +1641,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
 
         self.increment_tx_total();
 
-        self.send_802154_frame(ieee802154_frame).await
+        self.send_802154_frame(ieee802154_frame, None).await
     }
 
     /// Zigbee spec 3.6.4.3: relay a unicast frame addressed to another device.

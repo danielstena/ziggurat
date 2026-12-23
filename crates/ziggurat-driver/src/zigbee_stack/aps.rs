@@ -22,6 +22,12 @@ use super::{
 };
 use crate::frame_token::TrafficClass;
 
+fn time_door_lock(profile_id: u16, cluster_id: u16, data: &[u8]) -> bool {
+    profile_id == 0x0104
+        && cluster_id == 0x0101
+        && matches!(data, [1, _, 0 | 1, 0] | [1, _, 0x0a, _, _])
+}
+
 impl PendingApsAck {
     fn begin_transmission(&mut self) {
         if let AckPhase::Queued(timeout) = self.phase {
@@ -125,6 +131,9 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         drop(pending);
 
         if let Some(PendingApsAck { slot, .. }) = matched {
+            if let Some(timing) = &slot.timing {
+                timing.lock().aps_ack(now);
+            }
             slot.resolve(TrackStage::Delivery, Ok(()));
         }
     }
@@ -284,6 +293,9 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         priority: TxPriority,
         route: RouteDirective,
     ) -> Result<SendHandle, EnqueueError> {
+        // HA Door Lock: only credential-free lock/unlock and Get User Status.
+        let timing = time_door_lock(profile_id, cluster_id, &data)
+            .then(|| super::send_handle::RadioTiming::new(self.core_now(), priority));
         let asdu = FrameBytes::from_slice(&data).map_err(|_| EnqueueError::PayloadTooLong)?;
         let aps_seq = self.next_aps_counter();
 
@@ -340,7 +352,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             counter: aps_seq,
         });
 
-        let (handle, slot) = SendHandle::new();
+        let (handle, slot) = SendHandle::with_timing(timing);
 
         // With an APS ack, the sender resolves only `handed_off` (next-hop acceptance);
         // the ack arrival/timeout resolves `delivered` through the slot held here. Without
@@ -565,6 +577,19 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_time_credential_free_door_lock_requests() {
+        let eligible = |data: &[u8]| time_door_lock(0x0104, 0x0101, data);
+        assert!(eligible(&[1, 2, 0, 0]));
+        assert!(eligible(&[1, 2, 1, 0]));
+        assert!(eligible(&[1, 2, 10, 3, 0]));
+        assert!(!eligible(&[1, 2, 1, 1, 42]));
+        assert!(!eligible(&[1, 2, 5, 0]));
+        assert!(!eligible(&[0x18, 2, 10, 3, 0]));
+        assert!(!time_door_lock(0x0104, 6, &[1, 2, 0, 0]));
+        assert!(!time_door_lock(0, 0x0101, &[1, 2, 0, 0]));
+    }
 
     fn queued() -> (SendHandle, PendingApsAck) {
         let (handle, slot) = SendHandle::new();

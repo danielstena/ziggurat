@@ -176,7 +176,9 @@ impl SendTracker {
         }
 
         for id in done {
-            self.entries.remove(&id);
+            if let Some(entry) = self.entries.remove(&id) {
+                entry.handle.log_radio_timing(id);
+            }
         }
 
         out

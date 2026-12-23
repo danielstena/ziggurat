@@ -371,6 +371,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     pub(super) async fn send_802154_frame<Payload: ziggurat_ieee_802154::FramePayload>(
         &self,
         frame: Ieee802154Frame<Payload>,
+        tracked: Option<(&TxOutcome, TxPriority)>,
     ) -> Result<(), DeliveryError> {
         // Increment the 802.15.4 sequence number
         let final_frame = if !frame.header().frame_control.sequence_number_suppression {
@@ -417,20 +418,32 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         }
 
         let channel = self.core().mac.channel;
-        let result = self
-            .radio
-            .transmit(TxFrame {
-                psdu: final_frame.to_bytes_without_fcs(),
-                channel: Some(channel),
-                csma_ca: true,
-                max_frame_retries: self.tunables.mac_max_frame_retries(),
-                max_csma_backoffs: self.tunables.mac_max_csma_backoffs(),
-                security_processed: true,
-            })
-            .await?;
-
+        let tx = TxFrame {
+            psdu: final_frame.to_bytes_without_fcs(),
+            channel: Some(channel),
+            csma_ca: true,
+            max_frame_retries: self.tunables.mac_max_frame_retries(),
+            max_csma_backoffs: self.tunables.mac_max_csma_backoffs(),
+            security_processed: true,
+        };
+        let timing = tracked.and_then(|(outcome, priority)| {
+            Some((outcome.tracked_slot()?.timing.as_ref()?, priority))
+        });
+        if let Some((t, priority)) = timing {
+            let hop = match final_frame.header().dest_address {
+                Some(Ieee802154Address::Nwk(Nwk(n))) => Some(n),
+                _ => None,
+            };
+            t.lock().transmit(self.core_now(), hop, priority);
+        }
+        let result = self.radio.transmit(tx).await?;
         match result {
-            TxResult::Acked => Ok(()),
+            TxResult::Acked => {
+                if let Some((t, _)) = timing {
+                    t.lock().mac_ack(self.core_now());
+                }
+                Ok(())
+            }
             // A frame with no destination (e.g. a beacon) never requested an ACK, so
             // "no ACK" is the expected outcome, not a failure.
             TxResult::NoAck => final_frame

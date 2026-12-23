@@ -10,7 +10,57 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::sync::{Mutex, Notify};
 
-use super::DeliveryError;
+use super::{CoreInstant, DeliveryError, TxPriority};
+use alloc::boxed::Box;
+
+// Keep timestamps on the tracked send, including indirect delivery and NWK retries.
+// Neither a back-filled handoff nor successful enqueue is a radio observation.
+#[derive(Debug)]
+pub(super) struct RadioTiming {
+    start: CoreInstant,
+    requested: TxPriority,
+    first: Option<(CoreInstant, Option<u16>, TxPriority)>,
+    attempts: u32,
+    mac: Option<CoreInstant>,
+    aps: Option<CoreInstant>,
+}
+
+impl RadioTiming {
+    pub(super) fn new(start: CoreInstant, requested: TxPriority) -> Self {
+        Self {
+            start,
+            requested,
+            first: None,
+            attempts: 0,
+            mac: None,
+            aps: None,
+        }
+    }
+
+    pub(super) fn transmit(&mut self, now: CoreInstant, hop: Option<u16>, priority: TxPriority) {
+        self.first.get_or_insert((now, hop, priority));
+        self.attempts = self.attempts.saturating_add(1);
+    }
+
+    pub(super) fn mac_ack(&mut self, now: CoreInstant) {
+        self.mac.get_or_insert(now);
+    }
+
+    pub(super) fn aps_ack(&mut self, now: CoreInstant) {
+        self.aps.get_or_insert(now);
+    }
+
+    fn from_first(&self, end: Option<CoreInstant>) -> Option<u64> {
+        end?.as_micros().checked_sub(self.first?.0.as_micros())
+    }
+
+    fn to_first(&self) -> Option<u64> {
+        self.first?
+            .0
+            .as_micros()
+            .checked_sub(self.start.as_micros())
+    }
+}
 
 /// Which of a send's two verdicts a resolution supplies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +92,7 @@ struct Progress {
 #[derive(Debug)]
 pub struct SendSlot {
     progress: Mutex<Progress>,
+    pub(super) timing: Option<Box<Mutex<RadioTiming>>>,
     handed_off_wake: Notify,
     delivered_wake: Notify,
     cancelled: AtomicBool,
@@ -55,8 +106,9 @@ pub struct SendProgress {
 }
 
 impl SendSlot {
-    fn new() -> Self {
+    fn new(timing: Option<RadioTiming>) -> Self {
         Self {
+            timing: timing.map(|t| Box::new(Mutex::new(t))),
             progress: Mutex::new(Progress::default()),
             handed_off_wake: Notify::new(),
             delivered_wake: Notify::new(),
@@ -138,7 +190,29 @@ impl SendHandle {
     /// `Arc<SendSlot>` into the send's [`TxOutcome::Track`](super::TxOutcome::Track) so
     /// the producer and this handle share it.
     pub(crate) fn new() -> (Self, Arc<SendSlot>) {
-        let slot = Arc::new(SendSlot::new());
+        Self::with_timing(None)
+    }
+
+    /// Emit one bounded summary at terminal sweep. No frame contents or EUI64.
+    pub fn log_radio_timing(&self, request_id: u16) {
+        if let Some(timing) = &self.slot.timing {
+            let t = timing.lock();
+            tracing::info!(
+                request_id,
+                requested = ?t.requested,
+                effective = ?t.first.map(|f| f.2),
+                first_hop = t.first.and_then(|f| f.1),
+                attempts = t.attempts,
+                to_first_tx_us = t.to_first(),
+                tx_to_mac_ack_us = t.from_first(t.mac),
+                tx_to_aps_ack_us = t.from_first(t.aps),
+                "Zigbee radio timing"
+            );
+        }
+    }
+
+    pub(super) fn with_timing(timing: Option<RadioTiming>) -> (Self, Arc<SendSlot>) {
+        let slot = Arc::new(SendSlot::new(timing));
         (Self { slot: slot.clone() }, slot)
     }
 
@@ -197,5 +271,63 @@ impl SendHandle {
     /// registration and re-checks.
     pub fn set_completion_wake(&self, wake: Arc<Notify>) {
         self.slot.progress.lock().completion_wake = Some(wake);
+    }
+}
+
+#[cfg(test)]
+mod timing_tests {
+    use super::super::{SendKind, SendRequest, TxOutcome};
+    use super::*;
+    use crate::frame_token::{TrafficClass, take};
+    use alloc::collections::BinaryHeap;
+    use ziggurat_ieee_802154::Ieee802154Frame;
+
+    #[test]
+    fn first_attempt_survives_retry_and_ack_does_not_invent_mac() {
+        let at = CoreInstant::from_micros;
+        let mut t = RadioTiming::new(at(100), TxPriority::UserHigh);
+        assert_eq!(t.to_first(), None);
+        assert_eq!(t.from_first(t.aps), None);
+        t.transmit(at(150), Some(42), TxPriority::StackCritical);
+        t.transmit(at(200), Some(43), TxPriority::UserHigh);
+        assert_eq!(
+            t.first,
+            Some((at(150), Some(42), TxPriority::StackCritical))
+        );
+        assert_eq!(t.attempts, 2);
+        t.aps_ack(at(700));
+        t.aps_ack(at(750));
+        assert_eq!(t.to_first(), Some(50));
+        assert_eq!(t.from_first(t.aps), Some(550));
+        assert_eq!(t.from_first(t.mac), None);
+        t.mac_ack(at(720));
+        assert_eq!(t.from_first(t.mac), Some(570));
+        assert_eq!(t.from_first(Some(at(149))), None);
+    }
+
+    #[test]
+    fn host_high_passes_normal_but_preserves_stack_priority_and_fifo() {
+        let mut queue = BinaryHeap::new();
+        for (seq, priority) in [
+            TxPriority::from_host(0),
+            TxPriority::from_host(1),
+            TxPriority::from_host(1),
+            TxPriority::StackCritical,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let frame = Ieee802154Frame::from_bytes_without_fcs(&[2, 0, 1]).unwrap();
+            queue.push(SendRequest {
+                seq: seq as u32,
+                priority,
+                kind: Box::new(SendKind::Raw { frame }),
+                outcome: TxOutcome::Discard,
+                token: take(TrafficClass::Host).unwrap(),
+            });
+        }
+        for expected in [3, 1, 2, 0] {
+            assert_eq!(queue.pop().unwrap().seq, expected);
+        }
     }
 }
